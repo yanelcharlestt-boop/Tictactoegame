@@ -21,9 +21,49 @@ export default async (req) => {
     }
     throw new Error('busy');
   }
+
+  async function settle(gid, me, d) {
+    let fin = null;
+    await change('res/' + gid, (r) => {
+      if (r.done) return false;
+      r.rep ||= {}; r.rep[me.id] = { s: d.s, k: d.k, key: me.key };
+      const ids = Object.keys(r.rep);
+      if (ids.length === 2 && r.rep[ids[0]].s + r.rep[ids[1]].s === 1 && r.rep[ids[0]].k === r.rep[ids[1]].k) { r.done = true; fin = { ids, rep: r.rep }; }
+      else if (ids.length === 2) r.done = true;                      // disagreement: nobody gains anything
+    });
+    if (!fin) return;
+    const [A, B] = fin.ids, k = fin.rep[A].k, cur = {};
+    for (const id of fin.ids) cur[id] = (await get('rate/' + id)) || {};
+    const ra = cur[A][k]?.r ?? 1000, rb = cur[B][k]?.r ?? 1000;
+    const upd = (id, r, ro, s) => { const o = cur[id][k] || { g: 0, h: [] }, K = o.g < 20 ? 48 : 24; return { r: Math.round(r + K * (s - 1 / (1 + 10 ** ((ro - r) / 400)))), g: o.g + 1, h: [...o.h, r].slice(-40) }; };
+    cur[A][k] = upd(A, ra, rb, fin.rep[A].s); cur[B][k] = upd(B, rb, ra, fin.rep[B].s);
+    const wk = (() => { const t = new Date(), y = new Date(Date.UTC(t.getUTCFullYear(), 0, 1)); return t.getUTCFullYear() + '-W' + Math.ceil(((t - y) / 864e5 + 1) / 7); })(), mo = new Date().toISOString().slice(0, 7);
+    for (const id of fin.ids) {
+      await db.setJSON('rate/' + id, cur[id]);
+      const u = await get('user/' + fin.rep[id].key), best = Object.values(cur[id]).sort((x, y) => y.r - x.r)[0];
+      await change('col/lb', (c) => { const o = c[id] || {}; c[id] = { name: u.name, country: u.country || '', r: best.r, h: [...best.h, best.r].slice(-40), wk, wb: o.wk === wk ? o.wb : best.h.at(-1) ?? best.r, mo, mb: o.mo === mo ? o.mb : best.h.at(-1) ?? best.r }; });
+      await change('col/rates', (c) => { c[id] = cur[id]; });
+    }
+  }
   let b;
   try { const t = await req.text(); if (t.length > 100000) throw 0; b = JSON.parse(t); } catch { return json({ error: 'Bad request.' }); }
 
+  const secret = (await get('secret'))?.v || await (async () => { const v = crypto.randomBytes(32).toString('hex'); await db.setJSON('secret', { v }, { onlyIfNew: true }); return (await get('secret')).v; })();
+  const mac = (x) => crypto.createHmac('sha256', secret).update(x).digest('hex');
+  const issue = async (u) => { const token = crypto.randomBytes(24).toString('hex'); await db.setJSON('token/' + token, { id: u.id, key: u.name.toLowerCase() }); return json({ token, user: { id: u.id, name: u.name, country: u.country, created: u.created } }); };
+  if (b.auth === 'pkchal') { const n = crypto.randomBytes(16).toString('hex') + '.' + Date.now(); return json({ challenge: n + '.' + mac(n) }); }
+  if (b.auth === 'pkin') {                                           // sign in with a passkey
+    try {
+      const cred = await get('pk/' + String(b.id).slice(0, 200)); if (!cred) return json({ error: 'Passkey not recognised.' });
+      const cd = Buffer.from(b.cd, 'base64'), c = JSON.parse(cd.toString()), ad = Buffer.from(b.ad, 'base64'), [n, t, m] = Buffer.from(String(c.challenge), 'base64url').toString().split('.');
+      const host = new URL(req.url).hostname;
+      if (c.type !== 'webauthn.get' || m !== mac(n + '.' + t) || Date.now() - Number(t) > 300000 || new URL(c.origin).hostname !== host) throw 0;
+      if (!ad.subarray(0, 32).equals(crypto.createHash('sha256').update(host).digest()) || !(ad[32] & 1)) throw 0;
+      const good = crypto.verify('sha256', Buffer.concat([ad, crypto.createHash('sha256').update(cd).digest()]), crypto.createPublicKey({ key: Buffer.from(cred.spki, 'base64'), format: 'der', type: 'spki' }), Buffer.from(b.sig, 'base64'));
+      if (!good) throw 0;
+      return issue(await get('user/' + cred.key));
+    } catch { return json({ error: 'Passkey sign-in failed.' }); }
+  }
   if (b.auth) {
     const name = String(b.name || '').trim(), key = name.toLowerCase(), pw = String(b.pw || '');
     if (!/^[\w .-]{2,20}$/.test(name)) return json({ error: 'Use 2 to 20 letters or numbers for your name.' });
@@ -36,13 +76,16 @@ export default async (req) => {
       const r = await db.setJSON('user/' + key, u, { onlyIfNew: true });
       if (!r.modified) return json({ error: 'That name is taken.' });
     } else if (!u || hash(pw, u.salt) !== u.hash) return json({ error: 'Wrong name or password.' });
-    const token = crypto.randomBytes(24).toString('hex');
-    await db.setJSON('token/' + token, { id: u.id, key });
-    return json({ token, user: { id: u.id, name: u.name, country: u.country, created: u.created } });
+    return issue(u);
   }
 
   const who = /^[a-f0-9]{48}$/.test(b.token || '') ? await get('token/' + b.token) : null;
   if (!who) return json({ error: 'signin' });
+  if (b.pkreg) {                                                     // add a passkey to this account
+    if (!b.pkreg.id || !b.pkreg.spki) return json({ error: 'Bad passkey.' });
+    await db.setJSON('pk/' + String(b.pkreg.id).slice(0, 200), { key: who.key, spki: b.pkreg.spki });
+    return json({ ok: true });
+  }
   const admin = who.key === OWNER, now = Date.now(), peer = String(b.peer || '').slice(0, 24);
   const own = 'data/users/' + who.id;
   const allowed = (c) => safe(c) && (!c.startsWith('data/') || c === own);
@@ -74,8 +117,14 @@ export default async (req) => {
   for (const m of ops) {
     if (m.t !== 'kv.set' && m.t !== 'kv.del') continue;
     const col = String(m.col), id = String(m.id);
+    if (col === 'results') {                                             // both players report; Elo moves only if they agree
+      const d = m.data || {}, gid = String(d.gid || '');
+      let good = id === gid + ':' + who.id && safe(gid) && /^[\w .:|/-]{1,60}$/.test(String(d.k)) && [0, 0.5, 1].includes(d.s) && !m.merge;
+      if (good) { try { await settle(gid, who, d); } catch { good = false; } }
+      acks.push({ t: 'ack', rid: m.rid, ok: good }); continue;
+    }
     let ok = allowed(col) && safe(id) && (admin || (col !== 'site' && col !== 'tourneys' && col !== 'resets')) && JSON.stringify(m.data ?? null).length <= 60000;
-    if (col === 'lb' && id !== who.id) ok = false;                       // you can only write your own leaderboard line
+    if (col === 'lb' || col === 'rates') ok = false;                     // only the server writes ratings
     if ((col === 'chat' || col === 'reports') && !admin && m.t === 'kv.del') ok = false;
     if (ok && col === 'resets') {                                        // owner resets a password
       const key = id.toLowerCase(), u = await get('user/' + key), pw = String(m.data?.pw || '');
@@ -95,4 +144,3 @@ export default async (req) => {
   }
   return json({ admin, acks, rooms, cols });
 };
-
